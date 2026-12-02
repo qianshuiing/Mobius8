@@ -1,0 +1,125 @@
+name: Build 莫比乌斯环 Unified APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+    inputs:
+      base_repo:
+        description: '融合基线仓库'
+        required: true
+        default: 'miaowunya-base'
+        type: choice
+        options:
+          - miaowunya-base
+          - upstream-base
+      build_variant:
+        description: '构建变体'
+        required: true
+        default: 'release'
+        type: choice
+        options:
+          - release
+          - debug
+
+permissions:
+  contents: write
+
+jobs:
+  build-unified-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Current Repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Clone & Fuse Repositories
+        run: |
+          BASE="${{ github.event.inputs.base_repo || 'miaowunya-base' }}"
+          if [ "$BASE" = "miaowunya-base" ]; then
+            git clone --depth=1 https://github.com/MiaoWuNYA/rikkahub-sillytavern-android.git app-src
+            git clone --depth=1 https://github.com/rikkahub/rikkahub.git secondary-src
+          else
+            git clone --depth=1 https://github.com/rikkahub/rikkahub.git app-src
+            git clone --depth=1 https://github.com/MiaoWuNYA/rikkahub-sillytavern-android.git secondary-src
+          fi
+          mkdir -p app-src/app/src/main/assets
+          cp -rn secondary-src/app/src/main/assets/. app-src/app/src/main/assets/ || true
+
+      - name: Patch Branding (莫比乌斯环) & Package ID
+        run: |
+          cd app-src
+          if [ -f app/build.gradle.kts ]; then
+            sed -i -E 's/applicationId\s*=\s*"[^"]+"/applicationId = "me.rerere.mobius.unified"/' app/build.gradle.kts
+          fi
+          find app/src/main/res -name "strings.xml" -exec sed -i -E 's|<string name="app_name">[^<]*</string>|<string name="app_name">莫比乌斯环</string>|g' {} +
+          if [ -f ../mobius-icon.png ]; then
+            for d in mdpi hdpi xhdpi xxhdpi xxxhdpi; do
+              mkdir -p app/src/main/res/mipmap-$d
+              cp -f ../mobius-icon.png app/src/main/res/mipmap-$d/ic_launcher.png
+              cp -f ../mobius-icon.png app/src/main/res/mipmap-$d/ic_launcher_round.png
+            done
+            rm -f app/src/main/res/mipmap-anydpi-v26/ic_launcher*.xml || true
+          fi
+          if [ ! -f app/google-services.json ]; then
+            echo '{"project_info":{"project_number":"100000000000","project_id":"mobius-unified"},"client":[{"client_info":{"mobilesdk_app_id":"1:100000000000:android:00000000","android_client_info":{"package_name":"me.rerere.mobius.unified"}},"oauth_client":[],"api_key":[{"current_key":"AIzaSyLocalPlaceholderKey00"}],"services":{}}],"configuration_version":"1"}' > app/google-services.json
+          fi
+
+      - name: Build & Sign Unified APK
+        run: |
+          cd app-src
+          chmod +x gradlew
+          VARIANT="${{ github.event.inputs.build_variant || 'release' }}"
+          TASK="assembleRelease"
+          if [ "$VARIANT" = "debug" ]; then
+            TASK="assembleDebug"
+          fi
+          ./gradlew $TASK --no-daemon
+
+          mkdir -p ../release-out
+          RAW_APK=$(find app/build/outputs/apk -name "*.apk" | head -n 1)
+          if [ -z "$RAW_APK" ]; then
+            echo "No APK generated!" && exit 1
+          fi
+
+          # 自动生成临时签名证书并签名（确保未签名的 Release APK 可直接安装在手机上）
+          if echo "$RAW_APK" | grep -q "unsigned"; then
+            keytool -genkey -v -keystore /tmp/mobius-release.jks -alias mobius \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass mobius1234 -keypass mobius1234 \
+              -dname "CN=Mobius, OU=Mobile, O=Mobius, L=Local, ST=Local, C=CN"
+            BUILD_TOOLS_DIR=$(find "$ANDROID_HOME/build-tools" -maxdepth 1 -mindepth 1 | sort -V | tail -n 1)
+            "$BUILD_TOOLS_DIR/zipalign" -f -p 4 "$RAW_APK" /tmp/aligned.apk
+            "$BUILD_TOOLS_DIR/apksigner" sign --ks /tmp/mobius-release.jks \
+              --ks-pass pass:mobius1234 --key-pass pass:mobius1234 \
+              --out "../release-out/mobius-unified-$VARIANT.apk" /tmp/aligned.apk
+          else
+            cp -f "$RAW_APK" "../release-out/mobius-unified-$VARIANT.apk"
+          fi
+
+      - name: Upload Unified APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mobius-unified-apk
+          path: release-out/*.apk
+
+      - name: Publish APK to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ github.run_number }}
+          name: 莫比乌斯环 v1.0.${{ github.run_number }}
+          body: "自动融合构建产物（集成 rikkahub/rikkahub 与 MiaoWuNYA/rikkahub-sillytavern-android）"
+          files: release-out/*.apk
